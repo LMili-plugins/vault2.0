@@ -1,0 +1,271 @@
+package com.example.vault.scheduler;
+
+import fun.bm.mili.api.CancellableTask;
+import fun.bm.mili.api.EntityOrphanedException;
+import fun.bm.mili.api.EntityTaskContext;
+import fun.bm.mili.api.Mili;
+import fun.bm.mili.api.Scheduler;
+import org.bukkit.Bukkit;
+import org.bukkit.Location;
+import org.bukkit.entity.Entity;
+import org.bukkit.plugin.Plugin;
+
+import java.util.Set;
+import java.util.concurrent.CopyOnWriteArraySet;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+
+/**
+ * 统一调度入口：Vault 2.0 (LMili) 的所有异步 / 延迟 / 周期 / 区域任务都在这里收口。
+ *
+ * <p>为什么需要它：LMili 没有「主线程」，全局串行点是全局 tick 线程；worker 线程
+ * （{@code runAsync}）不允许调用任何 Bukkit API。把调度集中到一个类，业务代码只依赖
+ * 这里的语义方法，后续调整 API 层级或修 bug 都只改一处。
+ *
+ * <p>实现要点：
+ * <ul>
+ *   <li>{@code async*} 走 {@code Mili.scheduler()} 的完整版 API（真实延迟队列，等待期间不占线程）；</li>
+ *   <li>{@code sync*} 走 {@code Bukkit.getScheduler().runTask}，由服务端桥接落到全局 tick 线程；
+ *       已在该线程时直接执行，少一跳；</li>
+ *   <li>周期任务一律是「本轮结束后才排下一轮」的自重排递归链，单轮耗时超过周期也不会叠加并发；</li>
+ *   <li>调度器未就绪（启动早期）时退到 Bukkit 桥接路径，任务不会静默丢失；</li>
+ *   <li>所有返回的句柄都会被追踪，插件关闭时可一键撤销。</li>
+ * </ul>
+ */
+public final class Schedulers {
+
+    /** 实体任务回调：允许抛异常（含受检的 EntityOrphanedException），由本工具统一消化。 */
+    @FunctionalInterface
+    public interface EntityAction {
+        void run(EntityTaskContext ctx) throws Exception;
+    }
+
+    private final Plugin plugin;
+    private final Set<CancellableTask> tracked = new CopyOnWriteArraySet<>();
+
+    private Schedulers(Plugin plugin) {
+        this.plugin = plugin;
+    }
+
+    public static Schedulers of(Plugin plugin) {
+        return new Schedulers(plugin);
+    }
+
+    // ------------------------------------------------------------- async
+
+    /** 异步执行一次（数据库、文件、网络等阻塞操作）。回调里禁止调用 Bukkit API。 */
+    public CancellableTask async(Runnable runnable) {
+        Scheduler scheduler = mili();
+        if (scheduler != null) {
+            CancellableTask handle = scheduler.runAsyncCancellable(runnable);
+            track(handle);
+            return handle;
+        }
+        fallback("async", () -> {
+            try {
+                Bukkit.getScheduler().runTaskAsynchronously(plugin, runnable);
+            } catch (Throwable t) {
+                plugin.getLogger().warning("LMili 调度器未就绪且 Bukkit 桥接不可用，async 任务未提交: " + t);
+            }
+        });
+        return CancellableTask.NONE;
+    }
+
+    /** 真实延迟队列：到期才执行，等待期间不占任何工作线程。 */
+    public CancellableTask asyncDelayed(long delay, TimeUnit unit, Runnable runnable) {
+        long millis = Math.max(0L, unit.toMillis(delay));
+        Scheduler scheduler = mili();
+        if (scheduler != null) {
+            CancellableTask handle = scheduler.runDelayedCancellable(runnable, millis, TimeUnit.MILLISECONDS);
+            track(handle);
+            return handle;
+        }
+        fallback("delayed", () -> {
+            try {
+                Bukkit.getScheduler().runTaskLaterAsynchronously(plugin, runnable, Math.max(0L, (millis + 49L) / 50L));
+            } catch (Throwable t) {
+                plugin.getLogger().warning("LMili 调度器未就绪且 Bukkit 桥接不可用，delayed 任务未提交: " + t);
+            }
+        });
+        return CancellableTask.NONE;
+    }
+
+    /**
+     * 异步周期任务（自重排递归链）。语义与固定速率一致：单轮耗时超过周期也不叠加并发，
+     * 周期间隔最多一个全局 tick 的抖动。
+     */
+    public CancellableTask atFixedRateAsync(long delay, long period, TimeUnit unit, Runnable task) {
+        long first = Math.max(0L, unit.toMillis(delay));
+        long stepMillis = Math.max(1L, unit.toMillis(period));
+        Handle handle = new Handle();
+        final Runnable[] step = new Runnable[1];
+        step[0] = () -> {
+            if (!plugin.isEnabled()) return;
+            try {
+                task.run();
+            } catch (Throwable t) {
+                plugin.getLogger().warning("周期任务异常: " + t);
+            }
+            if (!plugin.isEnabled()) return;
+            handle.set(asyncDelayed(stepMillis, TimeUnit.MILLISECONDS, step[0]));
+        };
+        handle.set(asyncDelayed(first, TimeUnit.MILLISECONDS, step[0]));
+        return handle;
+    }
+
+    // -------------------------------------------------------------- sync
+
+    /** 在全局 tick 线程执行；已在该线程则直接执行。 */
+    public void sync(Runnable runnable) {
+        if (Bukkit.isPrimaryThread()) {
+            runnable.run();
+            return;
+        }
+        try {
+            Bukkit.getScheduler().runTask(plugin, runnable);
+        } catch (Throwable t) {
+            plugin.getLogger().warning("sync 任务提交失败: " + t);
+        }
+    }
+
+    /** 延迟后回到全局 tick 线程执行；延迟本身走真实延迟队列。 */
+    public CancellableTask syncDelayed(long delay, TimeUnit unit, Runnable runnable) {
+        return asyncDelayed(delay, unit, () -> sync(runnable));
+    }
+
+    /**
+     * 同步周期任务：任务体始终在全局 tick 线程执行，本轮结束后才排下一轮。
+     * 适合需要读取在线玩家 / 背包等「位置无关但必须在 tick 线程」的逻辑。
+     */
+    public CancellableTask syncAtFixedRate(long delay, long period, TimeUnit unit, Runnable task) {
+        long first = Math.max(0L, unit.toMillis(delay));
+        long stepMillis = Math.max(1L, unit.toMillis(period));
+        Handle handle = new Handle();
+        final Runnable[] step = new Runnable[1];
+        step[0] = () -> {
+            if (!plugin.isEnabled()) return;
+            try {
+                task.run();
+            } catch (Throwable t) {
+                plugin.getLogger().warning("同步周期任务异常: " + t);
+            }
+            if (!plugin.isEnabled()) return;
+            handle.set(syncDelayed(stepMillis, TimeUnit.MILLISECONDS, step[0]));
+        };
+        handle.set(syncDelayed(first, TimeUnit.MILLISECONDS, step[0]));
+        return handle;
+    }
+
+    // ------------------------------------------------------------ region
+
+    /** 在指定坐标所在区域线程执行；位置无效或调度器未就绪时退到全局 tick 线程。 */
+    public void forLocation(Location location, Runnable runnable) {
+        Scheduler scheduler = mili();
+        if (location != null && location.getWorld() != null && scheduler != null) {
+            scheduler.runAt(location, ctx -> runnable.run());
+            return;
+        }
+        sync(runnable);
+    }
+
+    /**
+     * 在实体所在区域线程执行。实体已消失（{@link EntityOrphanedException}）时安静退出，
+     * 这与 Folia 之前 {@code retired} 回调的语义一致。
+     */
+    public void forEntity(Entity entity, EntityAction action) {
+        Scheduler scheduler = mili();
+        if (entity == null || scheduler == null) {
+            sync(() -> runEntityAction(action, null));
+            return;
+        }
+        scheduler.forEntity(entity).run(ctx -> runEntityAction(action, ctx));
+    }
+
+    private void runEntityAction(EntityAction action, EntityTaskContext ctx) {
+        try {
+            action.run(ctx);
+        } catch (EntityOrphanedException ignored) {
+            // 实体/玩家已下线：安静退出
+        } catch (Throwable t) {
+            plugin.getLogger().warning("实体任务异常: " + t);
+        }
+    }
+
+    // ----------------------------------------------------------- checks
+
+    public boolean isPrimaryThread() {
+        return Bukkit.isPrimaryThread();
+    }
+
+    public void assertPrimary() {
+        if (!isPrimaryThread()) {
+            throw new IllegalStateException("非法的非全局 tick 线程 Bukkit 调用");
+        }
+    }
+
+    public boolean isLmiliReady() {
+        return mili() != null;
+    }
+
+    // --------------------------------------------------------- internal
+
+    private Scheduler mili() {
+        try {
+            return Mili.isSupported() ? Mili.scheduler() : null;
+        } catch (RuntimeException e) {
+            return null;
+        }
+    }
+
+    private void track(CancellableTask handle) {
+        if (handle == null || handle == CancellableTask.NONE) return;
+        tracked.add(handle);
+        if (tracked.size() >= 64) {
+            tracked.removeIf(CancellableTask::isDone);
+        }
+    }
+
+    private void fallback(String kind, Runnable action) {
+        // 仅在 LMili 调度器不可用时走到这里（启动早期）。Bukkit 桥接最终会把它排到
+        // 全局 tick / worker，任务不会因为 no-op 调度器而丢失。
+        action.run();
+    }
+
+    /** 关闭时撤销尚未到期的任务。 */
+    public void cancelAll() {
+        for (CancellableTask handle : tracked) {
+            try {
+                handle.cancel();
+            } catch (RuntimeException ignored) {
+                // 句柄可能已终结
+            }
+        }
+        tracked.clear();
+    }
+
+    /** 可链式取消的句柄：周期任务每次递归都会替换为下一个待执行任务的句柄。 */
+    private static final class Handle implements CancellableTask {
+        private final AtomicReference<CancellableTask> ref = new AtomicReference<>(CancellableTask.NONE);
+
+        void set(CancellableTask handle) {
+            if (handle != null) {
+                ref.set(handle);
+            }
+        }
+
+        @Override
+        public boolean cancel() {
+            return ref.get().cancel();
+        }
+
+        @Override
+        public boolean isCancelled() {
+            return ref.get().isCancelled();
+        }
+
+        @Override
+        public boolean isDone() {
+            return ref.get().isDone();
+        }
+    }
+}

@@ -1,5 +1,7 @@
 package com.example.vault.economy;
 
+import com.example.vault.scheduler.Schedulers;
+import fun.bm.mili.api.CancellableTask;
 import org.bukkit.Bukkit;
 import org.bukkit.OfflinePlayer;
 import org.bukkit.plugin.Plugin;
@@ -33,7 +35,8 @@ public final class TopCacheService {
     private final SimpleEconomy economy;
     private final Map<String, CachedTop> caches = new ConcurrentHashMap<>();
     private final AtomicBoolean refreshInProgress = new AtomicBoolean(false);
-    private volatile org.bukkit.scheduler.BukkitTask taskId;
+    private final Schedulers sched;
+    private volatile CancellableTask taskId;
 
     private static final class CachedTop {
         final List<TopEntry> list;
@@ -50,6 +53,7 @@ public final class TopCacheService {
     public TopCacheService(Plugin plugin, SimpleEconomy economy) {
         this.plugin = plugin;
         this.economy = economy;
+        this.sched = Schedulers.of(plugin);
     }
 
     public void start(long refreshSeconds) {
@@ -57,9 +61,11 @@ public final class TopCacheService {
             try { taskId.cancel(); } catch (Throwable ignored) {}
             taskId = null;
         }
-        long ticks = 20L * Math.max(1L, refreshSeconds);
-        taskId = Bukkit.getScheduler().runTaskTimerAsynchronously(plugin, this::refreshAll, ticks, ticks);
-        Bukkit.getScheduler().runTaskAsynchronously(plugin, this::refreshAll);
+        // LMili：build() 里要读 OfflinePlayer 名字，不能在 worker 线程调 Bukkit API，
+        // 因此刷新整条链路都落在全局 tick 线程（数据量小，排序开销可忽略）。
+        long millis = 50L * 20L * Math.max(1L, refreshSeconds);
+        taskId = sched.syncAtFixedRate(millis, millis, java.util.concurrent.TimeUnit.MILLISECONDS, this::refreshAll);
+        sched.sync(this::refreshAll);
     }
 
     public void shutdown() {
@@ -71,7 +77,7 @@ public final class TopCacheService {
 
     public void invalidateAll() {
         caches.clear();
-        Bukkit.getScheduler().runTaskAsynchronously(plugin, this::refreshAll);
+        sched.sync(this::refreshAll);
     }
 
     public void invalidate(String currencyId) {

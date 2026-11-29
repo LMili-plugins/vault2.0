@@ -1,6 +1,6 @@
 package com.example.vault.util;
 
-import org.bukkit.Bukkit;
+import com.example.vault.scheduler.Schedulers;
 import org.bukkit.plugin.java.JavaPlugin;
 
 import java.io.BufferedReader;
@@ -22,7 +22,8 @@ public class UpdateChecker {
     }
 
     public void getLatestVersion(Consumer<String> consumer) {
-        Bukkit.getScheduler().runTaskAsynchronously(this.plugin, () -> {
+        // LMili：HTTP 查询是阻塞 IO，放 worker；回调由调用方负责切回 tick 线程。
+        Schedulers.of(this.plugin).async(() -> {
             try {
                 HttpURLConnection connection = (HttpURLConnection) URI
                         .create("https://api.modrinth.com/v2/project/" + this.modrinthProjectId + "/version")

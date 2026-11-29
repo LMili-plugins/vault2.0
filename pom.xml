@@ -11,9 +11,11 @@
 
   <properties>
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
-    <maven.compiler.release>17</maven.compiler.release>
-    <spigot.api.version>1.8.8-R0.1-SNAPSHOT</spigot.api.version>
-    <jar.finalName>vault-2.1.2</jar.finalName>
+    <!-- LMili（Minecraft 26.2）要求 Java 25 运行时与编译基线 -->
+    <maven.compiler.release>25</maven.compiler.release>
+    <!-- Central 上 26.2-R0.2 起为完整版 API（含 runDelayed / CancellableTask）；版本号由上游 CI 自动递增 -->
+    <lmili.api.version>26.2-R0.2</lmili.api.version>
+    <jar.finalName>vault-lmili-2.1.2</jar.finalName>
   </properties>
 
   <repositories>
@@ -49,13 +51,38 @@
       <id>central</id>
       <url>https://repo1.maven.org/maven2/</url>
     </repository>
+    <!-- Paper / Folia 系公共仓库：lmili-api 传递依赖 net.md-5:bungeecord-chat 的来源 -->
+    <repository>
+      <id>papermc-public</id>
+      <url>https://repo.papermc.io/repository/maven-public/</url>
+    </repository>
   </repositories>
 
   <dependencies>
+    <!-- LMili 服务端 API（jar 内已打包 Paper/Folia API 面），provided 不打进产物。
+         排除 brigadier / bungeecord-chat：前者由服务端运行时提供且本项目未直接使用，
+         bungeecord-chat 改为下方显式依赖（版本对齐 LMili 所用的 Paper 构建）。 -->
     <dependency>
-      <groupId>org.spigotmc</groupId>
-      <artifactId>spigot-api</artifactId>
-      <version>${spigot.api.version}</version>
+      <groupId>io.github.xucy10</groupId>
+      <artifactId>lmili-api</artifactId>
+      <version>${lmili.api.version}</version>
+      <scope>provided</scope>
+      <exclusions>
+        <exclusion>
+          <groupId>com.mojang</groupId>
+          <artifactId>brigadier</artifactId>
+        </exclusion>
+        <exclusion>
+          <groupId>net.md-5</groupId>
+          <artifactId>bungeecord-chat</artifactId>
+        </exclusion>
+      </exclusions>
+    </dependency>
+    <!-- 聊天组件（ClickEvent / TextComponent / HoverEvent）：仅编译期需要，服务端自带 -->
+    <dependency>
+      <groupId>net.md-5</groupId>
+      <artifactId>bungeecord-chat</artifactId>
+      <version>1.21-R0.2-deprecated+build.21</version>
       <scope>provided</scope>
     </dependency>
     <!-- Incluir VaultAPI en el JAR para no requerir Vault.jar en runtime -->
@@ -78,40 +105,36 @@
       <version>2.11.5</version>
       <scope>provided</scope>
     </dependency>
+    <!-- MySQL 支持改为内置依赖（仅在 storage.use_mysql=true 时加载），
+         避免 libby 在运行时自建线程下载库，违反 LMili 线程红线 -->
     <dependency>
       <groupId>com.zaxxer</groupId>
       <artifactId>HikariCP</artifactId>
       <version>5.1.0</version>
-      <scope>provided</scope>
+      <scope>compile</scope>
     </dependency>
     <dependency>
       <groupId>com.mysql</groupId>
       <artifactId>mysql-connector-j</artifactId>
       <version>8.0.33</version>
-      <scope>provided</scope>
+      <scope>compile</scope>
+    </dependency>
+    <dependency>
+      <groupId>org.slf4j</groupId>
+      <artifactId>slf4j-api</artifactId>
+      <version>1.7.36</version>
+      <scope>compile</scope>
     </dependency>
     <dependency>
       <groupId>org.slf4j</groupId>
       <artifactId>slf4j-simple</artifactId>
       <version>1.7.36</version>
-      <scope>provided</scope>
-    </dependency>
-    <dependency>
-      <groupId>net.byteflux</groupId>
-      <artifactId>libby-bukkit</artifactId>
-      <version>1.3.1</version>
       <scope>compile</scope>
     </dependency>
-    <dependency>
-      <groupId>org.bstats</groupId>
-      <artifactId>bstats-bukkit</artifactId>
-      <version>3.0.2</version>
-      <scope>compile</scope>
-    </dependency>
+    <!-- bStats 会在后台自建调度线程，违反 LMili 线程红线，故移除统计上报 -->
   </dependencies>
 
   <build>
-    <directory>${build.dir}</directory>
     <finalName>${jar.finalName}</finalName>
     <plugins>
       <plugin>
@@ -125,7 +148,30 @@
       <plugin>
         <groupId>org.apache.maven.plugins</groupId>
         <artifactId>maven-shade-plugin</artifactId>
-        <version>3.5.0</version>
+        <version>3.6.1</version>
+        <!-- shade 内置的 ASM 版本无法解析 Java 25 (major 69) class，显式升级插件 classpath 上的 ASM -->
+        <dependencies>
+          <dependency>
+            <groupId>org.ow2.asm</groupId>
+            <artifactId>asm</artifactId>
+            <version>9.8</version>
+          </dependency>
+          <dependency>
+            <groupId>org.ow2.asm</groupId>
+            <artifactId>asm-commons</artifactId>
+            <version>9.8</version>
+          </dependency>
+          <dependency>
+            <groupId>org.ow2.asm</groupId>
+            <artifactId>asm-util</artifactId>
+            <version>9.8</version>
+          </dependency>
+          <dependency>
+            <groupId>org.ow2.asm</groupId>
+            <artifactId>asm-tree</artifactId>
+            <version>9.8</version>
+          </dependency>
+        </dependencies>
         <executions>
           <execution>
             <phase>package</phase>
@@ -138,12 +184,16 @@
               <minimizeJar>false</minimizeJar>
               <relocations>
                 <relocation>
-                  <pattern>org.bstats</pattern>
-                  <shadedPattern>com.example.vault.metrics</shadedPattern>
+                  <pattern>com.zaxxer.hikari</pattern>
+                  <shadedPattern>com.example.vault.libs.hikari</shadedPattern>
                 </relocation>
                 <relocation>
-                  <pattern>net.byteflux.libby</pattern>
-                  <shadedPattern>com.example.vault.libs.libby</shadedPattern>
+                  <pattern>com.mysql</pattern>
+                  <shadedPattern>com.example.vault.libs.mysql</shadedPattern>
+                </relocation>
+                <relocation>
+                  <pattern>org.slf4j</pattern>
+                  <shadedPattern>com.example.vault.libs.slf4j</shadedPattern>
                 </relocation>
               </relocations>
             </configuration>
@@ -174,24 +224,6 @@
   </build>
 
   <profiles>
-    <profile>
-      <id>legacy</id>
-      <properties>
-        <maven.compiler.release>17</maven.compiler.release>
-        <spigot.api.version>1.8.8-R0.1-SNAPSHOT</spigot.api.version>
-        <jar.finalName>vault-2.1.2-java17</jar.finalName>
-        <build.dir>${project.basedir}/target-java17</build.dir>
-      </properties>
-    </profile>
-    <profile>
-      <id>modern</id>
-      <properties>
-        <maven.compiler.release>21</maven.compiler.release>
-        <spigot.api.version>1.21.4-R0.1-SNAPSHOT</spigot.api.version>
-        <jar.finalName>vault-2.1.2-java21</jar.finalName>
-        <build.dir>${project.basedir}/target-java21</build.dir>
-      </properties>
-    </profile>
     <profile>
       <id>lint</id>
       <build>

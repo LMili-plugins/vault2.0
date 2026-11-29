@@ -2,6 +2,7 @@ package com.example.vault.menu;
 
 import com.example.vault.VaultPlugin;
 import com.example.vault.i18n.Messages;
+import com.example.vault.scheduler.Schedulers;
 import com.example.vault.util.ChatInputSanitizer;
 import org.bukkit.Bukkit;
 import org.bukkit.configuration.file.YamlConfiguration;
@@ -33,11 +34,13 @@ public class ConfigEditorService implements Listener {
 
     private final VaultPlugin plugin;
     private final Messages messages;
+    private final Schedulers sched;
     private final Map<UUID, Session> sessions = new ConcurrentHashMap<>();
 
     public ConfigEditorService(VaultPlugin plugin, Messages messages) {
         this.plugin = plugin;
         this.messages = messages;
+        this.sched = Schedulers.of(plugin);
     }
 
     public boolean isEditing(Player player) {
@@ -56,7 +59,7 @@ public class ConfigEditorService implements Listener {
         Session s = sessions.remove(player.getUniqueId());
         if (s == null) return false;
         player.sendMessage(messages.chat("settings.cancelled"));
-        Bukkit.getScheduler().runTask(plugin, () -> reopen(player, s.titleAfter));
+        sched.sync(() -> reopen(player, s.titleAfter));
         return true;
     }
 
@@ -74,7 +77,7 @@ public class ConfigEditorService implements Listener {
             return;
         }
 
-        Bukkit.getScheduler().runTask(plugin, () -> handleInput(player, s, msg));
+        sched.sync(() -> handleInput(player, s, msg));
     }
 
     private void handleInput(Player player, Session s, String msg) {

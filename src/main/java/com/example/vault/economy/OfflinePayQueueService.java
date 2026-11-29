@@ -1,6 +1,7 @@
 package com.example.vault.economy;
 
 import com.example.vault.i18n.Messages;
+import com.example.vault.scheduler.Schedulers;
 import com.example.vault.transactions.TxRecord;
 import com.example.vault.transactions.TxType;
 import com.example.vault.transactions.TransactionLogService;
@@ -54,6 +55,7 @@ public final class OfflinePayQueueService implements Listener {
     private final Plugin plugin;
     private final SimpleEconomy economy;
     private final Messages messages;
+    private final Schedulers sched;
     private final File storageFile;
     private final Map<Long, QueuedPay> queueById = new ConcurrentHashMap<>();
     private final Map<UUID, List<QueuedPay>> byToUuid = new ConcurrentHashMap<>();
@@ -63,6 +65,7 @@ public final class OfflinePayQueueService implements Listener {
         this.plugin = plugin;
         this.economy = economy;
         this.messages = messages;
+        this.sched = Schedulers.of(plugin);
         this.storageFile = new File(plugin.getDataFolder(), "offline_pay_queue.yml");
         load();
     }
@@ -185,7 +188,8 @@ public final class OfflinePayQueueService implements Listener {
     @EventHandler
     public void onPlayerJoin(PlayerJoinEvent event) {
         Player p = event.getPlayer();
-        Bukkit.getScheduler().runTask(plugin, () -> {
+        // LMili：PlayerJoinEvent 的触发线程不保证是全局 tick 线程，统一切回。
+        sched.sync(() -> {
             int n = deliverFor(p);
             if (n > 0) {
                 Map<String, String> ctx = new HashMap<>();

@@ -3,6 +3,7 @@ package com.example.vault.menu;
 import com.example.vault.VaultPlugin;
 import com.example.vault.i18n.Messages;
 import com.example.vault.loans.LoanService;
+import com.example.vault.scheduler.Schedulers;
 import com.example.vault.util.ChatInputSanitizer;
 import com.example.vault.util.ClickablePromptUtil;
 import com.example.vault.util.ColorUtil;
@@ -23,12 +24,14 @@ public class LoanMenuService implements Listener {
     private final VaultPlugin plugin;
     private final Messages messages;
     private final LoanService loanService;
+    private final Schedulers sched;
     private final java.util.Map<java.util.UUID, Wizard> wizards = new java.util.concurrent.ConcurrentHashMap<>();
 
     public LoanMenuService(VaultPlugin plugin, Messages messages, LoanService loanService) {
         this.plugin = plugin;
         this.messages = messages;
         this.loanService = loanService;
+        this.sched = Schedulers.of(plugin);
         plugin.getServer().getPluginManager().registerEvents(this, plugin);
     }
 
@@ -284,11 +287,11 @@ public class LoanMenuService implements Listener {
         String lower = msg.toLowerCase(java.util.Locale.ROOT);
         for (String word : getCancelWords()) {
             if (lower.equals(word)) {
-                Bukkit.getScheduler().runTask(plugin, () -> cancelWizard(player));
+                sched.sync(() -> cancelWizard(player));
                 return;
             }
         }
-        Bukkit.getScheduler().runTask(plugin, () -> handleWizardAmountInput(player, w, msg));
+        sched.sync(() -> handleWizardAmountInput(player, w, msg));
     }
 
     private String title() {
@@ -496,7 +499,7 @@ public class LoanMenuService implements Listener {
             boolean ok = loanService.createLoanFromWizard(player, principal, installments, installmentAmount, interval, firstDelay);
             wizards.remove(player.getUniqueId());
             if (ok) {
-                Bukkit.getScheduler().runTask(plugin, () -> openLoanMenu(player));
+                sched.sync(() -> openLoanMenu(player));
             }
             return;
         }
@@ -512,7 +515,7 @@ public class LoanMenuService implements Listener {
         boolean ok = loanService.createLoanFromWizard(player, principal, installments, installmentAmount, interval, firstDelay);
         if (ok) {
             wizards.remove(player.getUniqueId());
-            Bukkit.getScheduler().runTask(plugin, () -> openLoanMenu(player));
+            sched.sync(() -> openLoanMenu(player));
         }
     }
 

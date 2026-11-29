@@ -2,8 +2,9 @@ name: Vault
 main: net.milkbowl.vault.Vault
 load: STARTUP
 version: 2.1.2
-api-version: 1.13
-description: Internal Economy provider like Vault 2.0 (no Vault.jar dependency)
+api-version: '1.21'
+description: Internal Economy provider like Vault 2.0 (LMili edition, no Vault.jar dependency)
+mili-supported: true
 softdepend: [LuckPerms, PlaceholderAPI, SkinsRestorer]
 loadbefore: [MyCommand]
 commands:

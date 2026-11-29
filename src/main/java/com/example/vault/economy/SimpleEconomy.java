@@ -1,8 +1,10 @@
 package com.example.vault.economy;
 
+import com.example.vault.scheduler.Schedulers;
 import com.example.vault.transactions.TxRecord;
 import com.example.vault.transactions.TxType;
 import com.example.vault.transactions.TransactionLogService;
+import fun.bm.mili.api.CancellableTask;
 import net.milkbowl.vault.economy.Economy;
 import net.milkbowl.vault.economy.EconomyResponse;
 import net.milkbowl.vault.economy.EconomyResponse.ResponseType;
@@ -27,13 +29,12 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 public class SimpleEconomy implements Economy {
     private final Plugin plugin;
+    private final Schedulers sched;
 
     private final ConcurrentMap<String, CurrencyDef> currencyDefs = new ConcurrentHashMap<>();
     private final ConcurrentMap<String, CurrencyData> currencyData = new ConcurrentHashMap<>();
@@ -43,7 +44,7 @@ public class SimpleEconomy implements Economy {
     private final AtomicBoolean asyncDatabaseFlushScheduled = new AtomicBoolean(false);
     private final AtomicBoolean shuttingDown = new AtomicBoolean(false);
     private com.example.vault.storage.Database database = null;
-    private volatile ExecutorService databaseWriter;
+    private volatile CancellableTask pendingFlushTask;
     private volatile boolean asyncDatabaseWriteEnabled = true;
     private volatile long asyncDatabaseWriteDelayMs = 250L;
     private volatile Set<String> separatedWorlds = Collections.emptySet();
@@ -77,6 +78,7 @@ public class SimpleEconomy implements Economy {
 
     public SimpleEconomy(Plugin plugin) {
         this.plugin = plugin;
+        this.sched = Schedulers.of(plugin);
         loadCurrencyDefinitions();
         reloadStorageSettings();
     }
@@ -370,10 +372,9 @@ public class SimpleEconomy implements Economy {
             if (normalized != null) normalizedWorlds.add(normalized);
         }
         separatedWorlds = Collections.unmodifiableSet(normalizedWorlds);
-        if (database != null && asyncDatabaseWriteEnabled) {
-            ensureDatabaseWriter();
-        } else if (databaseWriter != null && (database == null || !asyncDatabaseWriteEnabled)) {
-            shutdownDatabaseWriter(false);
+        // LMili：不再需要自建写线程；未启用异步或未开 MySQL 时只需撤销待执行的防抖刷盘任务。
+        if (database == null || !asyncDatabaseWriteEnabled) {
+            cancelPendingDatabaseFlush(false);
         }
     }
 
@@ -859,7 +860,7 @@ public class SimpleEconomy implements Economy {
     public void saveAllNow() throws IOException {
         if (database != null) {
             shuttingDown.set(true);
-            shutdownDatabaseWriter(true);
+            cancelPendingDatabaseFlush(true);
             try {
                 CurrencyData d = currencyData.get(defaultCurrencyId);
                 Map<UUID, Double> snapshot = d.snapshotBalances();
@@ -925,7 +926,7 @@ public class SimpleEconomy implements Economy {
 
     public void close() {
         shuttingDown.set(true);
-        shutdownDatabaseWriter(true);
+        cancelPendingDatabaseFlush(true);
         if (database != null) {
             database.close();
         }
@@ -975,22 +976,28 @@ public class SimpleEconomy implements Economy {
 
     private void scheduleAsyncDatabaseFlush() {
         if (database == null || !asyncDatabaseWriteEnabled || shuttingDown.get()) return;
-        ensureDatabaseWriter();
         if (!asyncDatabaseFlushScheduled.compareAndSet(false, true)) return;
-        databaseWriter.execute(() -> {
-            try {
-                if (asyncDatabaseWriteDelayMs > 0L) {
-                    try { Thread.sleep(asyncDatabaseWriteDelayMs); }
-                    catch (InterruptedException ex) { Thread.currentThread().interrupt(); }
-                }
-                flushPendingDatabaseWrites();
-            } catch (java.sql.SQLException ex) {
-                plugin.getLogger().warning("Async MySQL balance save failed: " + ex.getMessage());
-            } finally {
-                asyncDatabaseFlushScheduled.set(false);
-                if (!pendingDatabaseWrites.isEmpty() && !shuttingDown.get()) scheduleAsyncDatabaseFlush();
-            }
-        });
+        // LMili：真实延迟队列代替「自建线程 + Thread.sleep」，等待期间不占用 worker；
+        // 同一时间最多一个待执行刷盘任务，连续写入会被合并到同一轮。
+        long delayMillis = Math.max(0L, asyncDatabaseWriteDelayMs);
+        if (delayMillis <= 0L) {
+            sched.async(this::runDatabaseFlush);
+            return;
+        }
+        pendingFlushTask = sched.asyncDelayed(delayMillis, TimeUnit.MILLISECONDS, this::runDatabaseFlush);
+    }
+
+    private void runDatabaseFlush() {
+        try {
+            flushPendingDatabaseWrites();
+        } catch (java.sql.SQLException ex) {
+            plugin.getLogger().warning("Async MySQL balance save failed: " + ex.getMessage());
+        } catch (Throwable t) {
+            plugin.getLogger().warning("Async MySQL balance save task failed: " + t);
+        } finally {
+            asyncDatabaseFlushScheduled.set(false);
+            if (!pendingDatabaseWrites.isEmpty() && !shuttingDown.get()) scheduleAsyncDatabaseFlush();
+        }
     }
 
     private void flushPendingDatabaseWrites() throws java.sql.SQLException {
@@ -1047,31 +1054,23 @@ public class SimpleEconomy implements Economy {
         return normalizeSeparatedWorld(worldName) != null;
     }
 
-    private void ensureDatabaseWriter() {
-        ExecutorService current = databaseWriter;
-        if (current != null && !current.isShutdown() && !current.isTerminated()) return;
-        synchronized (this) {
-            current = databaseWriter;
-            if (current != null && !current.isShutdown() && !current.isTerminated()) return;
-            databaseWriter = Executors.newSingleThreadExecutor(r -> {
-                Thread thread = new Thread(r, "vault-mysql-save");
-                thread.setDaemon(true);
-                return thread;
-            });
+    /**
+     * 关闭时收尾：先置 shuttingDown，再同步把剩余待写数据落库一次（drain 是原子的，
+     * 与可能仍在运行的 worker 刷盘任务并发也安全），最后撤销未到期任务。
+     */
+    private void cancelPendingDatabaseFlush(boolean flushRemaining) {
+        CancellableTask pending = pendingFlushTask;
+        pendingFlushTask = null;
+        if (flushRemaining) {
+            try { flushPendingDatabaseWrites(); }
+            catch (java.sql.SQLException ex) {
+                plugin.getLogger().warning("Failed to flush balances on shutdown: " + ex.getMessage());
+            } catch (Throwable t) {
+                plugin.getLogger().warning("Failed to flush balances on shutdown: " + t);
+            }
         }
-    }
-
-    private void shutdownDatabaseWriter(boolean waitForCompletion) {
-        ExecutorService current = databaseWriter;
-        databaseWriter = null;
-        if (current == null) return;
-        current.shutdown();
-        if (!waitForCompletion) return;
-        try {
-            if (!current.awaitTermination(5, TimeUnit.SECONDS)) current.shutdownNow();
-        } catch (InterruptedException ex) {
-            Thread.currentThread().interrupt();
-            current.shutdownNow();
+        if (pending != null) {
+            try { pending.cancel(); } catch (Throwable ignored) {}
         }
     }
 

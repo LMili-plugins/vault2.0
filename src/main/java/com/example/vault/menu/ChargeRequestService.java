@@ -1,6 +1,7 @@
 package com.example.vault.menu;
 
 import com.example.vault.i18n.Messages;
+import com.example.vault.scheduler.Schedulers;
 import com.example.vault.util.ChatInputSanitizer;
 import com.example.vault.util.ClickablePromptUtil;
 import net.milkbowl.vault.economy.Economy;
@@ -26,6 +27,7 @@ public class ChargeRequestService implements Listener {
     private final Economy economy;
     private final Messages messages;
     private final com.example.vault.storage.Database database;
+    private final Schedulers sched;
 
     private final Map<String, List<PendingRequest>> pendingByRecipient = new ConcurrentHashMap<>();
     private final Set<String> awaitingAmount = ConcurrentHashMap.newKeySet();
@@ -43,6 +45,7 @@ public class ChargeRequestService implements Listener {
         this.economy = economy;
         this.messages = messages;
         this.database = database;
+        this.sched = Schedulers.of(plugin);
     }
 
     private static class PendingRequest {
@@ -354,8 +357,8 @@ public class ChargeRequestService implements Listener {
                 event.setCancelled(true);
                 return;
             }
-            // Execute /pay target amount on main thread
-            Bukkit.getScheduler().runTask(plugin, () -> sender.performCommand("pay " + target + " " + amt));
+            // Execute /pay target amount on global tick thread
+            sched.sync(() -> sender.performCommand("pay " + target + " " + amt));
             event.setCancelled(true);
             return;
         }

@@ -9,28 +9,22 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        profile: [ legacy, modern ]
-        include:
-          - profile: legacy
-            java: '17'
-            dir: target-java17
-          - profile: modern
-            java: '21'
-            dir: target-java21
     steps:
       - uses: actions/checkout@v4
-      - name: "Set up JDK ${{ matrix.java }} (${{ matrix.profile }})"
+      - name: Set up JDK 25 (temurin)
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '${{ matrix.java }}'
+          java-version: '25'
           cache: 'maven'
-      - name: "Build with Maven -P${{ matrix.profile }}"
-        run: mvn -B -P${{ matrix.profile }} -DskipTests package
-      - name: "Upload artifact (${{ matrix.profile }})"
+      - name: Build with Maven (LMili, Java 25)
+        run: mvn -B -DskipTests package
+      - name: Verify plugin metadata in jar
+        run: |
+          jar=$(ls target/*.jar | head -n 1)
+          jar tf "$jar" | grep -E "^(plugin.yml|lmili.json)$"
+      - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: vault-jar-${{ matrix.profile }}
-          path: ${{ matrix.dir }}/*.jar
+          name: vault-lmili-jar
+          path: target/*.jar

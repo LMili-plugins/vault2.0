@@ -1,7 +1,9 @@
 package com.example.vault.economy;
 
+import com.example.vault.scheduler.Schedulers;
 import com.example.vault.transactions.TxRecord;
 import com.example.vault.transactions.TxType;
+import fun.bm.mili.api.CancellableTask;
 import net.milkbowl.vault.economy.EconomyResponse;
 import org.bukkit.Bukkit;
 import org.bukkit.OfflinePlayer;
@@ -17,6 +19,7 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.TimeUnit;
 
 public final class BankService {
     private final Plugin plugin;
@@ -24,12 +27,14 @@ public final class BankService {
     private final File file;
     private final ConcurrentMap<UUID, Double> bankBalances = new ConcurrentHashMap<>();
     private final ConcurrentMap<String, Double> teamBankBalances = new ConcurrentHashMap<>();
-    private volatile org.bukkit.scheduler.BukkitTask interestTask;
-    private volatile org.bukkit.scheduler.BukkitTask taxTask;
+    private final Schedulers sched;
+    private volatile CancellableTask interestTask;
+    private volatile CancellableTask taxTask;
 
     public BankService(Plugin plugin, SimpleEconomy economy) {
         this.plugin = plugin;
         this.economy = economy;
+        this.sched = Schedulers.of(plugin);
         this.file = new File(plugin.getDataFolder(), "bank_balances.yml");
         load();
     }
@@ -120,16 +125,16 @@ public final class BankService {
         long interestMinutes = Math.max(1L, plugin.getConfig().getLong("bank.interest.every_minutes", 60L));
         double interestPct = plugin.getConfig().getDouble("bank.interest.percent_per_period", 0.5);
         if (interestEnabled && interestPct > 0 && interestMinutes > 0) {
-            long ticks = interestMinutes * 60L * 20L;
-            interestTask = Bukkit.getScheduler().runTaskTimerAsynchronously(plugin, () -> applyInterest(interestPct), ticks, ticks);
+            long millis = interestMinutes * 60_000L;
+            interestTask = sched.atFixedRateAsync(millis, millis, TimeUnit.MILLISECONDS, () -> applyInterest(interestPct));
         }
         boolean taxEnabled = isTaxEnabled();
         long taxMinutes = Math.max(1L, plugin.getConfig().getLong("bank.tax.every_minutes", 180L));
         double taxPct = plugin.getConfig().getDouble("bank.tax.percent_per_period", 0.0);
         double taxThreshold = plugin.getConfig().getDouble("bank.tax.threshold", 1000000.0);
         if (taxEnabled && taxPct > 0 && taxMinutes > 0) {
-            long ticks = taxMinutes * 60L * 20L;
-            taxTask = Bukkit.getScheduler().runTaskTimerAsynchronously(plugin, () -> applyTax(taxPct, taxThreshold), ticks, ticks);
+            long millis = taxMinutes * 60_000L;
+            taxTask = sched.atFixedRateAsync(millis, millis, TimeUnit.MILLISECONDS, () -> applyTax(taxPct, taxThreshold));
         }
     }
 

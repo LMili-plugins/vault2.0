@@ -2,6 +2,7 @@ package com.example.vault.notifications;
 
 import com.example.vault.economy.SimpleEconomy;
 import com.example.vault.i18n.Messages;
+import com.example.vault.scheduler.Schedulers;
 import com.example.vault.transactions.TxRecord;
 import com.example.vault.transactions.TxType;
 import org.bukkit.Bukkit;
@@ -25,13 +26,12 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.TimeUnit;
 
 public final class DiscordWebhookNotifier {
     private final Plugin plugin;
     private final SimpleEconomy economy;
     private final Messages messages;
+    private final Schedulers sched;
     private final Set<String> recentlySent = Collections.synchronizedSet(new RollingLinkedHashSet(500));
     private final HttpClient client;
     private volatile String webhookUrl;
@@ -44,6 +44,7 @@ public final class DiscordWebhookNotifier {
         this.plugin = plugin;
         this.economy = economy;
         this.messages = messages;
+        this.sched = Schedulers.of(plugin);
         HttpClient c = null;
         try {
             c = HttpClient.newBuilder()
@@ -73,22 +74,26 @@ public final class DiscordWebhookNotifier {
 
     public void onTransactionBatch(List<TxRecord> batch, Throwable err) {
         if (!enabled) return;
-        if (err != null) {
-            sendAsync(buildErrorEmbed(err, batch == null ? 0 : batch.size()));
-            return;
-        }
-        if (batch == null || batch.isEmpty()) return;
-        int sent = 0;
-        for (TxRecord tx : batch) {
-            if (sent >= 5) break;
-            if (tx == null) continue;
-            double amt = Math.abs(tx.getAmount());
-            if (amt < thresholdAmount) continue;
-            if (recentlySent.contains(tx.getTxId())) continue;
-            recentlySent.add(tx.getTxId());
-            sent++;
-            sendAsync(buildThresholdEmbed(tx));
-        }
+        // 该回调由 worker 刷盘线程触发，而 embed 构建里要读 OfflinePlayer：
+        // LMili 下所有 Bukkit API 必须在全局 tick 线程调用，这里统一切回去。
+        sched.sync(() -> {
+            if (err != null) {
+                sendJson(buildErrorEmbed(err, batch == null ? 0 : batch.size()));
+                return;
+            }
+            if (batch == null || batch.isEmpty()) return;
+            int sent = 0;
+            for (TxRecord tx : batch) {
+                if (sent >= 5) break;
+                if (tx == null) continue;
+                double amt = Math.abs(tx.getAmount());
+                if (amt < thresholdAmount) continue;
+                if (recentlySent.contains(tx.getTxId())) continue;
+                recentlySent.add(tx.getTxId());
+                sent++;
+                sendJson(buildThresholdEmbed(tx));
+            }
+        });
     }
 
     public void onDupeDetected(TxRecord tx, boolean hard) {
@@ -96,7 +101,7 @@ public final class DiscordWebhookNotifier {
         String key = "DUPE:" + tx.getTxId();
         if (recentlySent.contains(key)) return;
         recentlySent.add(key);
-        sendAsync(buildDupeEmbed(tx, hard));
+        sched.sync(() -> sendJson(buildDupeEmbed(tx, hard)));
     }
 
     // ---------- i18n helpers ----------
@@ -317,7 +322,7 @@ public final class DiscordWebhookNotifier {
         return sb.toString();
     }
 
-    private void sendAsync(String json) {
+    private void sendJson(String json) {
         if (!enabled || json == null || client == null) return;
         try {
             HttpRequest req = HttpRequest.newBuilder()
@@ -327,17 +332,18 @@ public final class DiscordWebhookNotifier {
                     .header("User-Agent", "Vault-2.1-Economy")
                     .POST(HttpRequest.BodyPublishers.ofString(json, StandardCharsets.UTF_8))
                     .build();
-            CompletableFuture<HttpResponse<Void>> f = client.sendAsync(req, HttpResponse.BodyHandlers.discarding());
-            f.orTimeout(10L, TimeUnit.SECONDS).whenComplete((resp, t) -> {
-                if (t != null) {
-                    plugin.getLogger().warning("[Discord] Failed to deliver webhook: " + t.getMessage());
-                    return;
-                }
-                if (resp != null) {
+            // LMili：阻塞 HTTP 放在 worker 线程执行，不再使用 JDK 自带异步客户端的隐式线程池。
+            sched.async(() -> {
+                try {
+                    HttpResponse<Void> resp = client.send(req, HttpResponse.BodyHandlers.discarding());
                     int code = resp.statusCode();
                     if (code < 200 || code >= 300) {
                         plugin.getLogger().warning("[Discord] Webhook returned HTTP " + code);
                     }
+                } catch (InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                } catch (Throwable t) {
+                    plugin.getLogger().warning("[Discord] Failed to deliver webhook: " + t.getMessage());
                 }
             });
         } catch (Throwable t) {

@@ -1,0 +1,9 @@
+{
+  "id": "xucy.vault2",
+  "name": "Vault 2.0 (LMili)",
+  "version": "2.1.2",
+  "publisher": "xucy",
+  "type": "plugin",
+  "dependencies": [],
+  "schedulerDelegation": "LMILI_REQUIRED"
+}

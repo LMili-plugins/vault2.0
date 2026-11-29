@@ -2,6 +2,7 @@ package com.example.vault.menu;
 
 import com.example.vault.i18n.Messages;
 import com.example.vault.economy.SimpleEconomy;
+import com.example.vault.scheduler.Schedulers;
 import com.example.vault.util.ColorUtil;
 import net.milkbowl.vault.economy.Economy;
 import org.bukkit.Bukkit;
@@ -30,6 +31,7 @@ public class PayMenuService implements Listener {
     private final Economy economy;
     private final Messages messages;
     private final ChargeRequestService chargeRequestService;
+    private final Schedulers sched;
     private final java.util.Map<java.util.UUID, String> submenuTargets = new java.util.concurrent.ConcurrentHashMap<>();
     private final java.util.Map<java.util.UUID, String> quickPayTargets = new java.util.concurrent.ConcurrentHashMap<>();
 
@@ -38,6 +40,7 @@ public class PayMenuService implements Listener {
         this.economy = economy;
         this.messages = messages;
         this.chargeRequestService = chargeRequestService;
+        this.sched = Schedulers.of(plugin);
     }
 
     public ChargeRequestService getChargeRequestService() {
@@ -470,7 +473,7 @@ public class PayMenuService implements Listener {
 
         // Abrir primero, luego registrar el objetivo (evita que onClose limpie el mapa)
         player.openInventory(inv);
-        Bukkit.getScheduler().runTask(plugin, () -> {
+        sched.sync(() -> {
             quickPayTargets.remove(player.getUniqueId());
             submenuTargets.put(player.getUniqueId(), target.getName());
         });
@@ -495,7 +498,7 @@ public class PayMenuService implements Listener {
 
         fillEmptyWithGreenGlass(inv);
         player.openInventory(inv);
-        Bukkit.getScheduler().runTask(plugin, () -> {
+        sched.sync(() -> {
             submenuTargets.remove(player.getUniqueId());
             quickPayTargets.put(player.getUniqueId(), target.getName());
         });

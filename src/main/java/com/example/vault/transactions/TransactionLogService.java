@@ -1,15 +1,14 @@
 package com.example.vault.transactions;
 
+import com.example.vault.scheduler.Schedulers;
 import com.example.vault.storage.Database;
-import org.bukkit.Bukkit;
+import fun.bm.mili.api.CancellableTask;
 import org.bukkit.plugin.Plugin;
 
 import java.io.IOException;
 import java.util.*;
 import java.util.concurrent.ConcurrentLinkedDeque;
 import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiConsumer;
@@ -23,10 +22,10 @@ public class TransactionLogService {
     private final ConcurrentLinkedDeque<TxRecord> pending = new ConcurrentLinkedDeque<>();
     private final AtomicBoolean flushInProgress = new AtomicBoolean(false);
     private final AtomicBoolean shuttingDown = new AtomicBoolean(false);
-    private volatile ExecutorService flusher;
-    private volatile int flushIntervalTicks = 5 * 20;
+    private final Schedulers sched;
+    private volatile CancellableTask schedulerTask;
+    private volatile int flushIntervalMillis = 5 * 20 * 50;
     private volatile int batchSize = 500;
-    private Integer bukkitTaskId;
     private final List<BiConsumer<TxRecord, Boolean>> dupeListeners = new CopyOnWriteArrayList<>();
     private final List<BiConsumer<List<TxRecord>, Throwable>> flushListeners = new CopyOnWriteArrayList<>();
 
@@ -44,6 +43,7 @@ public class TransactionLogService {
             plugin.getLogger().warning("Failed to create transactions JSON log: " + ex.getMessage());
         }
         this.jsonWriter = w;
+        this.sched = Schedulers.of(plugin);
         startScheduler();
     }
 
@@ -56,25 +56,9 @@ public class TransactionLogService {
     }
 
     private void startScheduler() {
-        if (Bukkit.getPluginManager().isPluginEnabled(plugin)) {
-            try {
-                bukkitTaskId = Bukkit.getScheduler().runTaskTimerAsynchronously(plugin, this::asyncFlushTick,
-                        flushIntervalTicks, flushIntervalTicks).getTaskId();
-            } catch (Throwable ignored) {
-                // Bukkit scheduler not yet available
-            }
-        }
-    }
-
-    private synchronized ExecutorService flusher() {
-        if (flusher == null || flusher.isShutdown()) {
-            flusher = Executors.newSingleThreadExecutor(r -> {
-                Thread t = new Thread(r, "VaultTxFlusher");
-                t.setDaemon(true);
-                return t;
-            });
-        }
-        return flusher;
+        // LMili：周期任务用「本轮结束后才排下一轮」的自重排链，避免自建线程。
+        schedulerTask = sched.atFixedRateAsync(flushIntervalMillis, flushIntervalMillis,
+                TimeUnit.MILLISECONDS, this::asyncFlushTick);
     }
 
     public boolean record(TxRecord.Builder builder) {
@@ -136,11 +120,15 @@ public class TransactionLogService {
             return;
         }
         if (!flushInProgress.compareAndSet(false, true)) return;
-        try {
-            flusher().submit(this::runFlush);
-        } catch (Throwable t) {
-            flushInProgress.set(false);
-        }
+        // LMili：刷盘是阻塞 IO，必须放在 worker 上；回调内不得触碰 Bukkit API。
+        sched.async(() -> {
+            try {
+                runFlush();
+            } catch (Throwable t) {
+                flushInProgress.set(false);
+                plugin.getLogger().warning("交易批处理异常: " + t);
+            }
+        });
     }
 
     void asyncFlushTick() {
@@ -201,17 +189,11 @@ public class TransactionLogService {
 
     public synchronized void shutdown() {
         shuttingDown.set(true);
-        if (bukkitTaskId != null) {
-            try { Bukkit.getScheduler().cancelTask(bukkitTaskId); } catch (Throwable ignored) {}
-            bukkitTaskId = null;
+        if (schedulerTask != null) {
+            try { schedulerTask.cancel(); } catch (Throwable ignored) {}
+            schedulerTask = null;
         }
         flushAllSynchronous();
-        ExecutorService f = flusher;
-        if (f != null) {
-            f.shutdown();
-            try { f.awaitTermination(3L, TimeUnit.SECONDS); } catch (InterruptedException ignored) {}
-            f.shutdownNow();
-        }
         if (jsonWriter != null) jsonWriter.close();
         try { dao.close(); } catch (IOException ignored) {}
     }

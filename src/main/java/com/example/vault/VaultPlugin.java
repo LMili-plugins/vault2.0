@@ -21,9 +21,11 @@ import com.example.vault.menu.ChargeRequestService;
 import com.example.vault.menu.ConfigEditorService;
 import com.example.vault.menu.VaultMenuService;
 import com.example.vault.transactions.TransactionLogService;
+import com.example.vault.scheduler.Schedulers;
 import com.example.vault.util.ColorUtil;
 import com.example.vault.util.UpdateChecker;
-import org.bstats.bukkit.Metrics;
+import fun.bm.mili.api.CancellableTask;
+import fun.bm.mili.api.Mili;
 import net.milkbowl.vault.economy.Economy;
 import org.bukkit.plugin.ServicePriority;
 import org.bukkit.plugin.java.JavaPlugin;
@@ -35,8 +37,6 @@ import org.bukkit.command.CommandSender;
 import org.bukkit.Bukkit;
 import org.bukkit.configuration.file.YamlConfiguration;
 
-import net.byteflux.libby.BukkitLibraryManager;
-import net.byteflux.libby.Library;
 import java.io.File;
 import java.io.InputStream;
 import java.io.InputStreamReader;
@@ -56,8 +56,9 @@ public class VaultPlugin extends JavaPlugin implements Listener {
     private BankService bankService;
     private HistoryMenuService historyMenu;
     private DiscordWebhookNotifier discord;
-    private org.bukkit.scheduler.BukkitTask autosaveTask;
-    private org.bukkit.scheduler.BukkitTask updateCheckTask;
+    private final Schedulers sched = Schedulers.of(this);
+    private CancellableTask autosaveTask;
+    private CancellableTask updateCheckTask;
     private volatile boolean updateAvailable = false;
     private volatile String remoteVersion = null;
     private volatile String lastAnnouncedVersion = null;
@@ -81,6 +82,12 @@ public class VaultPlugin extends JavaPlugin implements Listener {
 
     @Override
     public void onEnable() {
+        if (Mili.isSupported()) {
+            getLogger().info("LMili scheduler detected: " + Mili.version());
+        } else {
+            getLogger().warning("LMili scheduler not ready yet; scheduled tasks will use the Bukkit bridge until it is.");
+        }
+
         // Ensure data folder
         if (!getDataFolder().exists()) {
             getDataFolder().mkdirs();
@@ -88,10 +95,7 @@ public class VaultPlugin extends JavaPlugin implements Listener {
         // Recreate missing config.yml or merge in any new default keys.
         syncConfigFile();
 
-        // Load runtime dependencies (HikariCP, MySQL) if enabled
-        if (getConfig().getBoolean("storage.use_mysql", false)) {
-            loadDependencies();
-        }
+        // MySQL 依赖（HikariCP / mysql-connector-j）已内置于产物，仅在 use_mysql=true 时加载。
 
         // Load messages based on config language
         String lang = getConfig().getString("language", "en");
@@ -233,59 +237,13 @@ public class VaultPlugin extends JavaPlugin implements Listener {
         // Schedule update check and run one immediately
         if (getConfig().getBoolean("update_check", true)) {
             scheduleUpdateCheck();
-            getServer().getScheduler().runTaskAsynchronously(this, new Runnable() {
-                @Override public void run() { checkForUpdate(); }
-            });
+            sched.async(this::checkForUpdate);
         }
 
-        // Initialize bStats Metrics
-        // IMPORTANT: Replace 12345 with your own plugin ID from https://bstats.org
-        int pluginId = 28342;
-        Metrics metrics = new Metrics(this, pluginId);
-
-        // Custom charts
-        metrics.addCustomChart(new org.bstats.charts.SimplePie("storage_type", () -> 
-            getConfig().getBoolean("storage.use_mysql", false) ? "MySQL" : "Flatfile"
-        ));
-        
-        metrics.addCustomChart(new org.bstats.charts.SimplePie("language", () -> 
-            getConfig().getString("language", "en")
-        ));
+        // bStats 已移除：它会在后台自建调度线程，违反 LMili 的线程红线。
 
         com.example.vault.util.LogoPrinter.printEnable(this);
         getLogger().info(messages.get("plugin.enabled"));
-    }
-
-    private void loadDependencies() {
-        BukkitLibraryManager libraryManager = new BukkitLibraryManager(this);
-        libraryManager.addMavenCentral();
-
-        // SLF4J Simple (Required by HikariCP)
-        Library slf4j = Library.builder()
-                .groupId("org.slf4j")
-                .artifactId("slf4j-simple")
-                .version("1.7.36")
-                .build();
-        
-        // HikariCP
-        Library hikari = Library.builder()
-                .groupId("com.zaxxer")
-                .artifactId("HikariCP")
-                .version("5.1.0")
-                .build();
-        
-        // MySQL Connector/J
-        Library mysql = Library.builder()
-                .groupId("com.mysql")
-                .artifactId("mysql-connector-j")
-                .version("8.0.33")
-                .build();
-
-        getLogger().info("Loading libraries (HikariCP, MySQL)... this might take a moment on first run.");
-        libraryManager.loadLibrary(slf4j);
-        libraryManager.loadLibrary(hikari);
-        libraryManager.loadLibrary(mysql);
-        getLogger().info("Libraries loaded successfully.");
     }
 
     public void reloadPluginState() {
@@ -403,6 +361,7 @@ public class VaultPlugin extends JavaPlugin implements Listener {
 
     @Override
     public void onDisable() {
+        sched.cancelAll();
         com.example.vault.util.LogoPrinter.printDisable(this);
         // Unregister our Economy service
         getServer().getServicesManager().unregister(Economy.class, economy);
@@ -465,16 +424,15 @@ public class VaultPlugin extends JavaPlugin implements Listener {
         if (seconds <= 0) {
             return; // disabled
         }
-        long ticks = 20L * seconds;
-        autosaveTask = getServer().getScheduler().runTaskTimerAsynchronously(this, new Runnable() {
-            @Override public void run() {
-                try {
-                    provider.save();
-                } catch (java.io.IOException ex) {
-                    getLogger().warning("Autosave failed: " + ex.getMessage());
-                }
-            }
-        }, ticks, ticks);
+        long periodMillis = 50L * (20L * seconds);
+        autosaveTask = sched.atFixedRateAsync(periodMillis, periodMillis,
+                java.util.concurrent.TimeUnit.MILLISECONDS, () -> {
+                    try {
+                        provider.save();
+                    } catch (java.io.IOException ex) {
+                        getLogger().warning("Autosave failed: " + ex.getMessage());
+                    }
+                });
     }
 
     private void scheduleUpdateCheck() {
@@ -483,10 +441,9 @@ public class VaultPlugin extends JavaPlugin implements Listener {
             try { updateCheckTask.cancel(); } catch (Exception ignored) {}
             updateCheckTask = null;
         }
-        long periodTicks = 20L * 60L * 30L; // cada 30 minutos
-        updateCheckTask = getServer().getScheduler().runTaskTimerAsynchronously(this, new Runnable() {
-            @Override public void run() { checkForUpdate(); }
-        }, periodTicks, periodTicks);
+        long periodMillis = 50L * (20L * 60L * 30L); // cada 30 minutos
+        updateCheckTask = sched.atFixedRateAsync(periodMillis, periodMillis,
+                java.util.concurrent.TimeUnit.MILLISECONDS, this::checkForUpdate);
     }
 
     public void runUpdateCheckAndAnnounce(CommandSender requester) {
@@ -499,7 +456,7 @@ public class VaultPlugin extends JavaPlugin implements Listener {
 
             if (update) {
                 String msg = buildUpdateMessage(remote);
-                Bukkit.getScheduler().runTask(this, () -> {
+                sched.sync(() -> {
                    if (requester instanceof Player) {
                        sendClickableUpdateMessage(requester, msg);
                    } else {
@@ -529,7 +486,7 @@ public class VaultPlugin extends JavaPlugin implements Listener {
             updateAvailable = !normRemote.equalsIgnoreCase(normCurrent);
             
             if (updateAvailable && (lastAnnouncedVersion == null || !lastAnnouncedVersion.equals(remoteVersion))) {
-                 Bukkit.getScheduler().runTask(this, () -> {
+                 sched.sync(() -> {
                       notifyOnlineOps(remoteVersion);
                       sendConsoleUpdateMessage(normRemote);
                  });

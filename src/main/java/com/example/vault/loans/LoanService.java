@@ -1,8 +1,10 @@
 package com.example.vault.loans;
 
 import com.example.vault.i18n.Messages;
+import com.example.vault.scheduler.Schedulers;
 import com.example.vault.util.ChatInputSanitizer;
 import com.example.vault.util.ClickablePromptUtil;
+import fun.bm.mili.api.CancellableTask;
 import net.md_5.bungee.api.chat.ClickEvent;
 import net.milkbowl.vault.economy.Economy;
 import net.milkbowl.vault.economy.EconomyResponse;
@@ -16,7 +18,6 @@ import org.bukkit.event.player.AsyncPlayerChatEvent;
 import org.bukkit.plugin.Plugin;
 import org.bukkit.potion.PotionEffect;
 import org.bukkit.potion.PotionEffectType;
-import org.bukkit.scheduler.BukkitTask;
 
 import java.io.IOException;
 import java.util.List;
@@ -32,14 +33,16 @@ public class LoanService implements Listener {
     private final LoanStorage storage;
     private final Map<UUID, Loan> loans = new ConcurrentHashMap<>();
     private final Map<UUID, Conversation> conversations = new ConcurrentHashMap<>();
-    private BukkitTask task;
-    private BukkitTask defaultedEffectTask;
+    private final Schedulers sched;
+    private CancellableTask task;
+    private CancellableTask defaultedEffectTask;
 
     public LoanService(Plugin plugin, Economy economy, Messages messages, LoanStorage storage) {
         this.plugin = plugin;
         this.economy = economy;
         this.messages = messages;
         this.storage = storage;
+        this.sched = Schedulers.of(plugin);
         try {
             this.loans.putAll(storage.loadAll());
         } catch (IOException e) {
@@ -54,8 +57,9 @@ public class LoanService implements Listener {
         }
         int seconds = plugin.getConfig().getInt("loans.charge_check_seconds", 60);
         if (seconds <= 0) seconds = 60;
-        long period = 20L * seconds;
-        task = Bukkit.getScheduler().runTaskTimerAsynchronously(plugin, this::scanAndCharge, period, period);
+        long periodMillis = 50L * 20L * seconds;
+        // LMili：扫描 + 扣款要读 economy / 发消息 / 存盘，全部落在全局 tick 线程。
+        task = sched.syncAtFixedRate(periodMillis, periodMillis, java.util.concurrent.TimeUnit.MILLISECONDS, this::scanAndCharge);
         startDefaultedEffectTask();
     }
 
@@ -105,8 +109,9 @@ public class LoanService implements Listener {
         if (specs.isEmpty()) return;
 
         int durationTicks = durationSeconds * 20;
-        long period = refreshSeconds * 20L;
-        defaultedEffectTask = Bukkit.getScheduler().runTaskTimer(plugin, () -> applyDefaultedEffects(specs, durationTicks), period, period);
+        long periodMillis = 50L * refreshSeconds * 20L;
+        defaultedEffectTask = sched.syncAtFixedRate(periodMillis, periodMillis,
+                java.util.concurrent.TimeUnit.MILLISECONDS, () -> applyDefaultedEffects(specs, durationTicks));
     }
 
     private void applyDefaultedEffects(java.util.List<PotionEffectSpec> specs, int durationTicks) {
@@ -448,7 +453,7 @@ public class LoanService implements Listener {
             if (loan.getNextChargeAtMs() <= 0) continue;
             if (loan.getNextChargeAtMs() > now) continue;
             UUID uuid = loan.getBorrower();
-            Bukkit.getScheduler().runTask(plugin, () -> chargeOnce(uuid));
+            chargeOnce(uuid);
         }
     }
 
@@ -565,7 +570,7 @@ public class LoanService implements Listener {
             }
         }
 
-        Bukkit.getScheduler().runTask(plugin, () -> handleConversationInput(player, c, msg));
+        sched.sync(() -> handleConversationInput(player, c, msg));
     }
 
     private void handleConversationInput(Player player, Conversation c, String msg) {
