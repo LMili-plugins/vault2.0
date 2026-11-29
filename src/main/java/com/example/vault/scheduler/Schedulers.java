@@ -11,9 +11,13 @@ import org.bukkit.entity.Entity;
 import org.bukkit.plugin.Plugin;
 import org.bukkit.scheduler.BukkitTask;
 
+import java.util.List;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CopyOnWriteArraySet;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
@@ -29,7 +33,8 @@ import java.util.concurrent.atomic.AtomicReference;
  *   <li>{@code sync*} 走 {@code Bukkit.getScheduler().runTask}，由服务端桥接落到全局 tick 线程；
  *       已在该线程时直接执行，少一跳；</li>
  *   <li>周期任务一律是「本轮结束后才排下一轮」的自重排递归链，单轮耗时超过周期也不会叠加并发；</li>
- *   <li>调度器未就绪（启动早期）时退到 Bukkit 桥接路径，任务不会静默丢失；</li>
+ *   <li>调度器未就绪（启动早期）时周期服务一律挂起、就绪后自动恢复；桥接在该窗口会把任务内联派发，
+ *       自重排链一旦进入就会同栈递归直至 StackOverflowError；</li>
  *   <li>所有返回的句柄都会被追踪，插件关闭时可一键撤销。</li>
  * </ul>
  */
@@ -41,8 +46,14 @@ public final class Schedulers {
         void run(EntityTaskContext ctx) throws Exception;
     }
 
+    private static final long GATE_POLL_MILLIS = 25L;
+    private static final long GATE_TIMEOUT_MILLIS = 60_000L;
+
     private final Plugin plugin;
     private final Set<CancellableTask> tracked = new CopyOnWriteArraySet<>();
+    private final List<ParkedService> parked = new CopyOnWriteArrayList<>();
+    private final AtomicBoolean gateRunning = new AtomicBoolean(false);
+    private final AtomicBoolean degradedWarned = new AtomicBoolean(false);
 
     private Schedulers(Plugin plugin) {
         this.plugin = plugin;
@@ -99,6 +110,14 @@ public final class Schedulers {
         long first = Math.max(0L, unit.toMillis(delay));
         long stepMillis = Math.max(1L, unit.toMillis(period));
         Handle handle = new Handle();
+        if (mili() == null) {
+            return park(() -> startAtFixedRateAsync(handle, first, stepMillis, task));
+        }
+        startAtFixedRateAsync(handle, first, stepMillis, task);
+        return handle;
+    }
+
+    private void startAtFixedRateAsync(Handle handle, long first, long stepMillis, Runnable task) {
         final Runnable[] step = new Runnable[1];
         step[0] = () -> {
             if (!plugin.isEnabled()) return;
@@ -111,7 +130,6 @@ public final class Schedulers {
             handle.set(asyncDelayed(stepMillis, TimeUnit.MILLISECONDS, step[0]));
         };
         handle.set(asyncDelayed(first, TimeUnit.MILLISECONDS, step[0]));
-        return handle;
     }
 
     // -------------------------------------------------------------- sync
@@ -152,6 +170,14 @@ public final class Schedulers {
         long first = Math.max(0L, unit.toMillis(delay));
         long stepMillis = Math.max(1L, unit.toMillis(period));
         Handle handle = new Handle();
+        if (mili() == null) {
+            return park(() -> startSyncAtFixedRate(handle, first, stepMillis, task));
+        }
+        startSyncAtFixedRate(handle, first, stepMillis, task);
+        return handle;
+    }
+
+    private void startSyncAtFixedRate(Handle handle, long first, long stepMillis, Runnable task) {
         final Runnable[] step = new Runnable[1];
         step[0] = () -> {
             if (!plugin.isEnabled()) return;
@@ -164,7 +190,6 @@ public final class Schedulers {
             handle.set(syncDelayed(stepMillis, TimeUnit.MILLISECONDS, step[0]));
         };
         handle.set(syncDelayed(first, TimeUnit.MILLISECONDS, step[0]));
-        return handle;
     }
 
     // ------------------------------------------------------------ region
@@ -242,8 +267,59 @@ public final class Schedulers {
         action.run();
     }
 
+    /**
+     * 周期服务就绪门：未就绪时把启动闭包挂起（不提交到桥接，避免内联派发让自重排链同栈递归），
+     * 由公共池等待器在 {@code Mili.isSupported()} 为真后统一恢复。
+     */
+    private CancellableTask park(Runnable starter) {
+        ParkedService service = new ParkedService(starter);
+        this.parked.add(service);
+        if (this.degradedWarned.compareAndSet(false, true)) {
+            plugin.getLogger().warning("LMili 调度器未就绪，" + this.parked.size()
+                    + " 个周期服务已挂起，将在就绪后自动启动（未就绪时提交会被桥接内联派发）。");
+        }
+        if (this.gateRunning.compareAndSet(false, true)) {
+            CompletableFuture.runAsync(this::gateAwait);
+        }
+        return service;
+    }
+
+    private void gateAwait() {
+        long deadlineNanos = System.nanoTime() + GATE_TIMEOUT_MILLIS * 1_000_000L;
+        while (!this.parked.isEmpty()) {
+            if (mili() != null) {
+                break;
+            }
+            if (System.nanoTime() >= deadlineNanos) {
+                plugin.getLogger().severe("LMili 调度器未在超时内就绪，放弃 " + this.parked.size() + " 个已挂起的周期服务。");
+                this.parked.clear();
+                return;
+            }
+            try {
+                Thread.sleep(GATE_POLL_MILLIS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+        }
+        if (!this.parked.isEmpty()) {
+            Bukkit.getScheduler().runTask(plugin, this::flushParked);
+        }
+    }
+
+    private void flushParked() {
+        for (ParkedService service : this.parked) {
+            service.start();
+        }
+        this.parked.clear();
+    }
+
     /** 关闭时撤销尚未到期的任务。 */
     public void cancelAll() {
+        for (ParkedService service : this.parked) {
+            service.cancel();
+        }
+        this.parked.clear();
         for (CancellableTask handle : tracked) {
             try {
                 handle.cancel();
@@ -252,6 +328,37 @@ public final class Schedulers {
             }
         }
         tracked.clear();
+    }
+
+    /** 已挂起、等待就绪门恢复的周期服务。 */
+    private static final class ParkedService implements CancellableTask {
+        private final Runnable starter;
+        private final AtomicBoolean cancelled = new AtomicBoolean(false);
+
+        private ParkedService(Runnable starter) {
+            this.starter = starter;
+        }
+
+        void start() {
+            if (!this.cancelled.get()) {
+                this.starter.run();
+            }
+        }
+
+        @Override
+        public boolean cancel() {
+            return this.cancelled.compareAndSet(false, true);
+        }
+
+        @Override
+        public boolean isCancelled() {
+            return this.cancelled.get();
+        }
+
+        @Override
+        public boolean isDone() {
+            return false;
+        }
     }
 
     /** 把遗留 {@link BukkitTask} 适配为 {@link CancellableTask}。 */
