@@ -9,6 +9,7 @@ import org.bukkit.Bukkit;
 import org.bukkit.Location;
 import org.bukkit.entity.Entity;
 import org.bukkit.plugin.Plugin;
+import org.bukkit.scheduler.BukkitTask;
 
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArraySet;
@@ -128,9 +129,19 @@ public final class Schedulers {
         }
     }
 
-    /** 延迟后回到全局 tick 线程执行；延迟本身走真实延迟队列。 */
+    /**
+     * 延迟后在全局 tick 线程执行。单跳提交，避免「异步到期再 sync 回跳」的两段式组合
+     * 在调度器未就绪时被桥接内联成同栈无限递归。
+     */
     public CancellableTask syncDelayed(long delay, TimeUnit unit, Runnable runnable) {
-        return asyncDelayed(delay, unit, () -> sync(runnable));
+        long ticks = Math.max(0L, (Math.max(0L, unit.toMillis(delay)) + 49L) / 50L);
+        try {
+            BukkitTask task = Bukkit.getScheduler().runTaskLater(this.plugin, runnable, ticks);
+            return new BukkitTaskHandle(task);
+        } catch (Throwable t) {
+            this.plugin.getLogger().warning("syncDelayed 任务提交失败: " + t);
+            return CancellableTask.NONE;
+        }
     }
 
     /**
@@ -241,6 +252,35 @@ public final class Schedulers {
             }
         }
         tracked.clear();
+    }
+
+    /** 把遗留 {@link BukkitTask} 适配为 {@link CancellableTask}。 */
+    private static final class BukkitTaskHandle implements CancellableTask {
+        private final BukkitTask task;
+
+        BukkitTaskHandle(BukkitTask task) {
+            this.task = task;
+        }
+
+        @Override
+        public boolean cancel() {
+            if (this.task.isCancelled()) {
+                return false;
+            }
+            this.task.cancel();
+            return true;
+        }
+
+        @Override
+        public boolean isCancelled() {
+            return this.task.isCancelled();
+        }
+
+        @Override
+        public boolean isDone() {
+            // Bukkit API 无完成态查询，终态以已取消近似
+            return this.task.isCancelled();
+        }
     }
 
     /** 可链式取消的句柄：周期任务每次递归都会替换为下一个待执行任务的句柄。 */
