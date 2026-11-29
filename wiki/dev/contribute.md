@@ -1,6 +1,6 @@
 ---
 title: Contribute
-description: Maven setup, legacy/modern profiles (Java 17/21), i18n rules for 11 languages, prefix + space rule, HMAC notes.
+description: Maven setup（单一 LMili / Java 25 构建）, i18n rules for 11 languages, prefix + space rule, HMAC notes.
 ---
 
 # Contributing to Vault 2.1.0
@@ -10,9 +10,9 @@ Guide for developers who want to contribute to the project.
 ## Requirements
 
 - Git
-- JDK 17 (legacy profile) + JDK 21 (modern profile)
-- Maven 3.9+ (via included Maven Wrapper)
-- Spigot BuildTools (for servers 1.8.8 to 1.21)
+- JDK 25（编译与运行同一基线；CI 使用 temurin 25）
+- Maven 3.9+
+- 目标服务端：LMili 26.2
 
 ## Clone Repository
 
@@ -21,64 +21,26 @@ git clone https://github.com/yourorg/Vault.git
 cd Vault
 ```
 
-## Build with Maven Wrapper
+## Build with Maven
 
-Vault includes **Maven profiles** for dual builds (Java 17 legacy + Java 21 modern).
-
-| Profile | Java Target | Minecraft | Command |
-|---|---|---|---|
-| `legacy` | 17 | 1.8.8 - 1.20.4 | `mvnw -DskipTests package -P legacy` |
-| `modern` | 21 | 1.20.5 - 1.21+ | `mvnw -DskipTests package -P modern` |
-| `all` | both | complete | `mvnw -DskipTests package -P all` |
+只有单一构建目标：**LMili / Minecraft 26.2 / Java 25**（`maven.compiler.release=25`），不再区分 legacy / modern profile。
 
 ```bash
-# Legacy build (1.8.x - 1.20.x with Java 17)
-./mvnw clean package -DskipTests -P legacy
-# Output: target/Vault-2.1.0-legacy.jar
-
-# Modern build (1.20.5+ with Java 21)
-./mvnw clean package -DskipTests -P modern
-# Output: target/Vault-2.1.0-modern.jar
-
-# Full build (both jars)
-./mvnw clean package -DskipTests -P all
+mvn -B clean package -DskipTests
+# Output: target/vault-lmili-2.1.2.jar
 ```
 
-## Maven Profiles (pom.xml)
+产物名由 `<jar.finalName>` 固定为 `vault-lmili-${project.version}`；`plugin.yml` 与 `lmili.json` 同时位于 jar 根目录，`net.md-5:bungeecord-chat` 与 `io.github.xucy10:lmili-api` 为 provided（运行时由服务端提供）。
 
-```xml
-<profiles>
-    <!-- Java 17 for legacy versions -->
-    <profile>
-        <id>legacy</id>
-        <properties>
-            <maven.compiler.source>17</maven.compiler.source>
-            <maven.compiler.target>17</maven.compiler.target>
-            <maven.compiler.release>17</maven.compiler.release>
-            <classifier>legacy</classifier>
-        </properties>
-    </profile>
-
-    <!-- Java 21 for modern versions -->
-    <profile>
-        <id>modern</id>
-        <properties>
-            <maven.compiler.source>21</maven.compiler.source>
-            <maven.compiler.target>21</maven.compiler.target>
-            <maven.compiler.release>21</maven.compiler.release>
-            <classifier>modern</classifier>
-        </properties>
-    </profile>
-</profiles>
-```
+历史说明：旧版 pom 曾提供 `legacy`（Java 17）/ `modern`（Java 21）profile 及 `target-java17`、`target-java21` 输出目录，适配 LMili 时已移除。
 
 ## Run Tests
 
 ```bash
-./mvnw test -P legacy
+mvn -B test
 
 # Coverage
-./mvnw test jacoco:report -P legacy
+mvn -B test jacoco:report
 ```
 
 ## i18n Rules (11 languages)

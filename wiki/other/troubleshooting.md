@@ -286,8 +286,8 @@ User reports bug
 
 ## Quick Ticket Closure Checklist
 
-- [ ] Plugin version (2.1.0 legacy or modern)
-- [ ] Java 17 / 21 (according to profile)
+- [ ] Plugin version (`2.1.2`, `vault-lmili-2.1.2.jar`)
+- [ ] Java 25 (LMili build)
 - [ ] `/vault verify` 9/9 passed
 - [ ] Log with DEBUG level in `config.yml → logger: DEBUG`
 - [ ] `storage:` and `hmac:` config

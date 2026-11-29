@@ -1,7 +1,4 @@
 <p align="center">
-  <a href="https://bstats.org/plugin/bukkit/vault2/28342">
-    <img src="https://img.shields.io/bstats/servers/28342?label=Servers&logo=bstats&color=blue" alt="bStats Servers" />
-  </a>
   <img src="https://img.shields.io/github/v/release/shalom25/Vault2.0?display_name=tag" alt="Release" />
   <a href="https://github.com/shalom25/Vault2.0/releases">
     <img src="https://img.shields.io/github/downloads/shalom25/Vault2.0/total?label=GitHub&logo=github&color=gray" alt="GitHub Downloads" />
@@ -239,9 +236,3 @@ All reports should be submitted on our **Discord server** or via **GitHub Issues
 </p>
 
 ---
-
-<p align="center">
-  <a href="https://bstats.org/plugin/bukkit/vault2/28342">
-    <img src="https://bstats.org/signatures/bukkit/vault2.svg" alt="bStats Plugin Signature" />
-  </a>
-</p>

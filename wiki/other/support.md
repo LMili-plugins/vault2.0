@@ -52,9 +52,9 @@ Use this template so we can help you quickly:
 ```markdown
 ### Versions
 - Vault: `2.1.0` (put exact build)
-- Build: `legacy` (Java 17) / `modern` (Java 21)
-- Server: Paper `1.20.4` (put your fork and build)
-- Java: `OpenJDK 17.0.11`
+- Vault build: `vault-lmili-2.1.2.jar`
+- Server: LMili `26.2` (put your fork and build)
+- Java: `OpenJDK 25`
 - Relevant dependencies:
   - LuckPerms `5.4.102`
   - PlaceholderAPI `2.11.5`

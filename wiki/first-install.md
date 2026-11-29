@@ -13,8 +13,8 @@ Follow these steps to set up **Vault v2.1.0** from scratch on your Spigot / Pape
 
 | Layer | Requirement | Supported range | Note |
 | :--- | :--- | :--- | :--- |
-| ☕ Java | JDK / JRE | **17 LTS** or **21 LTS** | The JAR is distributed in two flavors: `vault-2.1.0-java17.jar` and `vault-2.1.0-java21.jar`. Do not mix versions. |
-| 📦 Server | Spigot / Paper / Purpur / Folia | **1.8.8 – 1.21.x** | `api-version: 1.13` in plugin.yml, but the plugin shims handlers for 1.8.8. |
+| ☕ Java | JDK | **25** | LMili（Minecraft 26.2）要求 Java 25 运行时与编译基线；插件按 `maven.compiler.release=25` 构建，只有单一产物。 |
+| 📦 Server | **LMili（Mili / 米粒，基于 Folia 的 26.2 服务端核心）** | **26.2** | `plugin.yml` 声明 `mili-supported: true`、`api-version: '1.21'`，jar 根含 `lmili.json`（id `xucy.vault2`）。不支持 Spigot / Paper / Purpur / Folia 直装。 |
 | 🔌 SoftDepends | LuckPerms, PlaceholderAPI, SkinsRestorer | (any stable) | Not mandatory; if present, Vault auto-integrates. |
 | 🗄️ Database | YAML (default) / MySQL 8.0+ / MariaDB 10.6+ | optional | MySQL requires `storage.use_mysql: true` and a schema + user with `CREATE / INSERT / SELECT / UPDATE / DELETE` privileges. |
 | 💾 RAM heap | Recommended minimum | **1 GB** for active MySQL | Default HikariCP pool = 10 connections. |
@@ -24,8 +24,7 @@ Follow these steps to set up **Vault v2.1.0** from scratch on your Spigot / Pape
 ## 📥 Installation (step by step)
 
 1. **Choose the correct JAR**
-   - For Java 17 servers → `vault-2.1.0-java17.jar`
-   - For Java 21 servers → `vault-2.1.0-java21.jar`
+   - 只有一个产物：`vault-lmili-2.1.2.jar`（Java 25，目标服务端 LMili 26.2）。
 
 2. **Stop the server** and place the JAR in your `plugins/` folder:
    ```
@@ -35,7 +34,7 @@ Follow these steps to set up **Vault v2.1.0** from scratch on your Spigot / Pape
    │   ├── PlaceholderAPI/
    │   ├── LuckPerms/
    │   └── Vault/           ← created on first boot
-   │   └── vault-2.1.0-java21.jar   ← PASTE HERE
+   │   └── vault-lmili-2.1.2.jar   ← PASTE HERE
    └── ...
    ```
 
